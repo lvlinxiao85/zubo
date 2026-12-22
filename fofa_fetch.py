@@ -298,6 +298,7 @@ def normalize_host(raw):
 
 def fetch_by_api(query):
     hosts = set()
+    failed = False
     for page in range(1, API_MAX_PAGES + 1):
         params = {
             "email": FOFA_EMAIL,
@@ -313,9 +314,11 @@ def fetch_by_api(query):
             data = r.json()
         except Exception as e:
             print(f"❌ API 请求失败：{e}")
+            failed = True
             break
         if data.get("error"):
             print(f"❌ API 返回错误：{data.get('errmsg')}")
+            failed = True
             break
         rows = data.get("results") or []
         for row in rows:
@@ -327,7 +330,7 @@ def fetch_by_api(query):
         if len(rows) < API_PAGE_SIZE:
             break
         time.sleep(2)
-    return hosts
+    return hosts, failed
 
 
 def fetch_by_web(query):
@@ -372,7 +375,15 @@ def collect_hosts():
     per_query = {}
     for q in FOFA_QUERIES:
         print(f"📡 查询：{q}")
-        got = fetch_by_api(q) if mode == "api" else fetch_by_web(q)
+        got = set()
+        if mode == "api":
+            got, failed = fetch_by_api(q)
+            if failed:
+                print("↩️ API 不可用（额度不足或凭证失效），本轮自动回退到网页模式")
+                mode = "web(fallback)"
+                got = fetch_by_web(q)
+        else:
+            got = fetch_by_web(q)
         per_query[q] = len(got)
         all_hosts |= got
         time.sleep(2)
@@ -515,16 +526,21 @@ def third_stage():
                 ip = m.group(1)
                 groups.setdefault(ip, []).append((ch_main, url))
 
-    # 检测代表频道 CCTV1
+    # 检测代表频道 CCTV1（并发探测，避免逐个 ffprobe 拖几分钟）
     valid_lines = []
-    for ip, entries in groups.items():
+
+    def probe_group(item):
+        ip, entries = item
         rep_channels = [u for c, u in entries if c == "CCTV1"]
         if not rep_channels:
-            continue
-        playable = any(check_stream(u) for u in rep_channels)
-        if playable:
-            for c, u in entries:
-                line = f"{c},{u}"
+            return []
+        if any(check_stream(u) for u in rep_channels):
+            return [f"{c},{u}" for c, u in entries]
+        return []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        for lines in pool.map(probe_group, groups.items()):
+            for line in lines:
                 if line not in valid_lines:
                     valid_lines.append(line)
 
