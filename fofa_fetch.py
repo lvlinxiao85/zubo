@@ -1,20 +1,40 @@
 import os
 import re
+import base64
 import requests
 import time
 import concurrent.futures
 import subprocess
+from urllib.parse import quote
 
 # ===============================
 # 配置区
-FOFA_URLS = {
-    "https://fofa.info/result?qbase64=InVkcHh5IiAmJiBjb3VudHJ5PSJDTiI%3D": "ip.txt",
-}
+# 凭证：优先从环境变量读取（GitHub Actions 里配 Secrets），不要在代码里写死
+FOFA_EMAIL = os.getenv("FOFA_EMAIL", "").strip()
+FOFA_KEY = os.getenv("FOFA_KEY", "").strip()
+FOFA_COOKIE = os.getenv("FOFA_COOKIE", "").strip()
+
+# 多条查询语句，覆盖面比单一语句大
+FOFA_QUERIES = [
+    '"udpxy" && country="CN"',
+    '"udpxy"',
+    'server="udpxy"',
+    'header="udpxy"',
+]
+
+API_PAGE_SIZE = 1000      # FOFA API 每页条数
+API_MAX_PAGES = 5         # 每条查询最多翻几页
+WEB_MAX_PAGES = 3         # 网页模式每条查询最多翻几页
+
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Referer": "https://fofa.info/",
 }
 
 COUNTER_FILE = "计数.txt"
+STATUS_FILE = "抓取状态.txt"
 IP_DIR = "ip"
 RTP_DIR = "rtp"
 ZUBO_FILE = "zubo.txt"
@@ -192,53 +212,223 @@ def check_and_clear_files_by_run_count():
         return "a", count
 
 # ===============================
-# IP 运营商判断
-def get_isp(ip):
-    if re.match(r"^(1[0-9]{2}|2[0-3]{2}|42|43|58|59|60|61|110|111|112|113|114|115|116|117|118|119|120|121|122|123|124|125|126|127|175|180|182|183|184|185|186|187|188|189|223)\.", ip):
-        return "电信"
-    elif re.match(r"^(42|43|58|59|60|61|110|111|112|113|114|115|116|117|118|119|120|121|122|123|124|125|126|127|175|180|182|183|184|185|186|187|188|189|223)\.", ip):
-        return "联通"
-    elif re.match(r"^(223|36|37|38|39|100|101|102|103|104|105|106|107|108|109|134|135|136|137|138|139|150|151|152|157|158|159|170|178|182|183|184|187|188|189)\.", ip):
-        return "移动"
-    else:
+# IP 运营商判断：优先用 ip-api 返回的 isp 字段，失败再退回网段前缀
+ISP_KEYWORDS = [
+    ("电信", ["电信", "chinanet", "ctc", "chinatelecom", "telecom"]),
+    ("联通", ["联通", "unicom", "china169", "cucc"]),
+    ("移动", ["移动", "cmcc", "chinamobile", "cmi"]),
+]
+
+
+def isp_from_name(isp_name):
+    if not isp_name:
         return "未知"
+    low = isp_name.lower()
+    for label, keys in ISP_KEYWORDS:
+        for k in keys:
+            if k in low:
+                return label
+    return "未知"
+
+
+def get_isp(ip, isp_name=""):
+    isp = isp_from_name(isp_name)
+    if isp != "未知":
+        return isp
+    # 兜底：按常见网段前缀粗判
+    if re.match(r"^(1\.|14\.|27\.|36\.|39\.|42\.|49\.|58\.|59\.|60\.|61\.|101\.|106\.|110\.|111\.|112\.|113\.|114\.|115\.|116\.|117\.|118\.|119\.|120\.|121\.|122\.|123\.|124\.|125\.|171\.|175\.|180\.|182\.|183\.|202\.|203\.|210\.|211\.|218\.|219\.|220\.|221\.|222\.)", ip):
+        return "电信"
+    if re.match(r"^(43\.|45\.|58\.|60\.|61\.|110\.|111\.|112\.|113\.|116\.|117\.|119\.|120\.|121\.|122\.|123\.|124\.|150\.|153\.|154\.|156\.|175\.|180\.|182\.|183\.|184\.|186\.|202\.|203\.|211\.|218\.|219\.|220\.|221\.|222\.)", ip):
+        return "联通"
+    if re.match(r"^(36\.|37\.|38\.|39\.|100\.|101\.|102\.|103\.|104\.|105\.|106\.|107\.|108\.|109\.|111\.|112\.|117\.|118\.|120\.|183\.|223\.)", ip):
+        return "移动"
+    return "未知"
+
 
 # ===============================
-# 第一阶段：爬取 + 分类写入
-def first_stage():
-    all_ips = set()
-    for url, filename in FOFA_URLS.items():
-        print(f"📡 正在爬取 {filename} ...")
+# geo/ISP 查询：使用 ip-api 批量接口（一次 100 个 IP），比逐个查快且不容易被限流
+def batch_lookup_geo(ips, chunk_size=100):
+    result = {}
+    ip_list = list(ips)
+    for i in range(0, len(ip_list), chunk_size):
+        chunk = ip_list[i:i + chunk_size]
+        payload = [{"query": ip, "lang": "zh-CN"} for ip in chunk]
         try:
-            r = requests.get(url, headers=HEADERS, timeout=15)
-            urls_all = re.findall(r'<a href="http://(.*?)"', r.text)
-            all_ips.update(u.strip() for u in urls_all)
+            r = requests.post("http://ip-api.com/batch", json=payload, timeout=20)
+            data = r.json()
+            # ip-api 成功时返回 list；失败时返回 dict 带 message
+            if isinstance(data, list):
+                for ip, item in zip(chunk, data):
+                    if isinstance(item, dict) and item.get("status") == "success":
+                        result[ip] = (
+                            item.get("regionName") or "未知",
+                            item.get("isp") or "",
+                        )
+            else:
+                print(f"⚠️ 批量查询返回异常：{data}")
         except Exception as e:
-            print(f"❌ 爬取失败：{e}")
+            print(f"⚠️ 批量查询失败（{len(chunk)} 个 IP）：{e}")
+        time.sleep(2)
+    return result
+
+
+# ===============================
+# FOFA 抓取：优先用 API，拿不到就用网页模式兜底
+def qbase64(query):
+    return base64.b64encode(query.encode("utf-8")).decode("ascii")
+
+
+def normalize_host(raw):
+    if not raw:
+        return None
+    h = raw.strip()
+    for prefix in ("https://", "http://"):
+        if h.startswith(prefix):
+            h = h[len(prefix):]
+    h = h.split("/")[0].split("?")[0].strip()
+    if not h or ":" not in h:
+        return None
+    ip, _, port = h.rpartition(":")
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+        return None
+    if not port.isdigit() or not (1 <= int(port) <= 65535):
+        return None
+    return f"{ip}:{port}"
+
+
+def fetch_by_api(query):
+    hosts = set()
+    for page in range(1, API_MAX_PAGES + 1):
+        params = {
+            "email": FOFA_EMAIL,
+            "key": FOFA_KEY,
+            "qbase64": qbase64(query),
+            "page": page,
+            "size": API_PAGE_SIZE,
+            "fields": "host,ip,port",
+        }
+        try:
+            r = requests.get("https://fofa.info/api/v1/search/all", params=params,
+                             headers=HEADERS, timeout=25)
+            data = r.json()
+        except Exception as e:
+            print(f"❌ API 请求失败：{e}")
+            break
+        if data.get("error"):
+            print(f"❌ API 返回错误：{data.get('errmsg')}")
+            break
+        rows = data.get("results") or []
+        for row in rows:
+            host = row[0] if isinstance(row, list) and row else row
+            h = normalize_host(host)
+            if h:
+                hosts.add(h)
+        print(f"   API 第 {page} 页：{len(rows)} 条，累计去重 {len(hosts)} 个")
+        if len(rows) < API_PAGE_SIZE:
+            break
+        time.sleep(2)
+    return hosts
+
+
+def fetch_by_web(query):
+    hosts = set()
+    cookies = {}
+    if FOFA_COOKIE:
+        for part in FOFA_COOKIE.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                cookies[k.strip()] = v.strip()
+    for page in range(1, WEB_MAX_PAGES + 1):
+        url = f"https://fofa.info/result?qbase64={quote(qbase64(query))}&page={page}"
+        try:
+            r = requests.get(url, headers=HEADERS, cookies=cookies or None, timeout=25)
+        except Exception as e:
+            print(f"❌ 网页请求失败：{e}")
+            break
+        text = r.text
+        found = set()
+        # 覆盖几种可能的结果形态
+        for pat in (r'<a[^>]+href="https?://([\d\.]+:\d+)"',
+                    r'"host"\s*:\s*"([\d\.]+:\d+)"',
+                    r'https?://([\d\.]+:\d+)/'):
+            for m in re.findall(pat, text):
+                h = normalize_host(m)
+                if h:
+                    found.add(h)
+        hosts |= found
+        print(f"   网页第 {page} 页：解析到 {len(found)} 个，累计 {len(hosts)} 个")
+        if not found:
+            if page == 1:
+                print("   提示：页面未解析到结果，通常是 FOFA 未登录/被风控。")
+            break
         time.sleep(3)
+    return hosts
+
+
+def collect_hosts():
+    mode = "api" if (FOFA_EMAIL and FOFA_KEY) else "web"
+    print(f"🔧 抓取模式：{mode}（API 模式需要 FOFA_EMAIL / FOFA_KEY）")
+    all_hosts = set()
+    per_query = {}
+    for q in FOFA_QUERIES:
+        print(f"📡 查询：{q}")
+        got = fetch_by_api(q) if mode == "api" else fetch_by_web(q)
+        per_query[q] = len(got)
+        all_hosts |= got
+        time.sleep(2)
+    return all_hosts, per_query, mode
+
+
+def write_status(mode, per_query, total_hosts, written, run_count):
+    lines = [
+        f"运行时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"抓取模式：{mode}",
+        f"查询数量：{len(FOFA_QUERIES)}",
+    ]
+    for q, n in per_query.items():
+        lines.append(f"  {q} -> {n} 个")
+    lines.append(f"抓取结果总计（去重后）：{total_hosts} 个")
+    lines.append(f"写入 ip 文件：{written} 个")
+    lines.append(f"当前轮次：{run_count}")
+    if total_hosts == 0:
+        lines.append("")
+        lines.append("⚠️ 本轮没有抓到任何数据。常见原因：")
+        lines.append("1) 未配置 FOFA_EMAIL / FOFA_KEY（API 模式需要，仓库 Settings → Secrets 里添加）")
+        lines.append("2) 网页模式未带登录 Cookie（可添加 FOFA_COOKIE Secret）")
+        lines.append("3) FOFA 请求被限流或页面结构变化")
+    with open(STATUS_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
+# ===============================
+# 第一阶段：抓取 + 分类写入
+def first_stage():
+    all_hosts, per_query, mode = collect_hosts()
+
+    geo = batch_lookup_geo({h.split(":")[0] for h in all_hosts})
 
     province_isp_dict = {}
-    for ip_port in all_ips:
-        try:
-            ip = ip_port.split(":")[0]
-            res = requests.get(f"http://ip-api.com/json/{ip}?lang=zh-CN", timeout=10)
-            data = res.json()
-            province = data.get("regionName", "未知")
-            isp = get_isp(ip)
-            if isp == "未知":
-                continue
-            fname = f"{province}{isp}.txt"
-            province_isp_dict.setdefault(fname, set()).add(ip_port)
-        except Exception:
+    for ip_port in all_hosts:
+        ip = ip_port.split(":")[0]
+        province, isp_name = geo.get(ip, ("未知", ""))
+        isp = get_isp(ip, isp_name)
+        if isp == "未知":
             continue
+        fname = f"{province}{isp}.txt"
+        province_isp_dict.setdefault(fname, set()).add(ip_port)
 
-    mode, run_count = check_and_clear_files_by_run_count()
+    mode_w, run_count = check_and_clear_files_by_run_count()
+    written = 0
     for filename, ip_set in province_isp_dict.items():
         path = os.path.join(IP_DIR, filename)
-        with open(path, mode, encoding="utf-8") as f:
+        with open(path, mode_w, encoding="utf-8") as f:
             for ip_port in sorted(ip_set):
                 f.write(ip_port + "\n")
-        print(f"{path} 已{'覆盖' if mode=='w' else '追加'}写入 {len(ip_set)} 个 IP")
+        written += len(ip_set)
+        print(f"{path} 已{'覆盖' if mode_w == 'w' else '追加'}写入 {len(ip_set)} 个 IP")
+
+    write_status(mode, per_query, len(all_hosts), written, run_count)
     print(f"✅ 第一阶段完成，当前轮次：{run_count}")
     return run_count
 
@@ -357,11 +547,12 @@ def push_all_files():
     print("🚀 推送所有更新文件到 GitHub...")
     os.system('git config --global user.name "github-actions"')
     os.system('git config --global user.email "github-actions@users.noreply.github.com"')
-    os.system("git add 计数.txt")
+    os.system("git add 计数.txt 抓取状态.txt")
     os.system("git add ip/*.txt || true")
     os.system("git add zubo.txt IPTV.txt || true")
-    os.system('git commit -m "自动更新：计数、IP文件、zubo.txt、IPTV.txt" || echo "⚠️ 无需提交"')
-    os.system("git push origin main || echo '⚠️ 推送失败'")
+    os.system('git commit -m "自动更新：计数、抓取状态、IP文件、zubo.txt、IPTV.txt" || echo "⚠️ 无需提交"')
+    branch = os.getenv("GITHUB_REF_NAME", "main")
+    os.system(f'git push origin "HEAD:{branch}" || echo "⚠️ 推送失败"')
 
 # ===============================
 # 主执行逻辑
