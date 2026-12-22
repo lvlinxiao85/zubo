@@ -15,16 +15,20 @@ FOFA_KEY = os.getenv("FOFA_KEY", "").strip()
 FOFA_COOKIE = os.getenv("FOFA_COOKIE", "").strip()
 
 # 多条查询语句，覆盖面比单一语句大
+# 说明：免费账号网页模式每页最多返回 10 条且无法翻页，靠「多组查询」来累积结果
 FOFA_QUERIES = [
-    '"udpxy" && country="CN"',
-    '"udpxy"',
     'server="udpxy"',
-    'header="udpxy"',
+    'server="udpxy" && country="CN"',
+    '"udpxy" && country="CN"',
+    '"udpxy" && country="HK"',
+    '"udpxy" && country="TW"',
+    'server="udpxy" && port="5140"',
+    '"udpxy" && port="4022"',
 ]
 
 API_PAGE_SIZE = 1000      # FOFA API 每页条数
 API_MAX_PAGES = 5         # 每条查询最多翻几页
-WEB_MAX_PAGES = 3         # 网页模式每条查询最多翻几页
+WEB_MAX_PAGES = 1         # 网页模式分页无效，固定取第 1 页
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
