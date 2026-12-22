@@ -481,6 +481,12 @@ def second_stage():
         if url_part not in unique:
             unique[url_part] = line
 
+    if not unique and os.path.exists(ZUBO_FILE):
+        old = open(ZUBO_FILE, encoding="utf-8").read().strip()
+        if old:
+            print("⚠️ 本轮无新增 URL，保留原 zubo.txt 不覆盖")
+            return
+
     with open(ZUBO_FILE, "w", encoding="utf-8") as f:
         for line in unique.values():
             f.write(line + "\n")
@@ -496,17 +502,32 @@ def third_stage():
         print("⚠️ zubo.txt 不存在，跳过")
         return
 
-    def check_stream(url, timeout=5):
+    def check_http(url, timeout=6):
+        """先用 HTTP 探测（快、容忍握手差异），失败再交给 ffprobe 判定"""
+        try:
+            r = requests.get(url, timeout=timeout, stream=True,
+                             headers={"User-Agent": "Lavf/59.27.100"})
+            ok = r.status_code in (200, 206)
+            if ok:
+                ok = len(next(r.iter_content(2048), b"")) > 0
+            r.close()
+            if ok:
+                return True
+        except Exception:
+            pass
         try:
             result = subprocess.run(
                 ["ffprobe", "-v", "error", "-show_streams", "-i", url],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=timeout + 2
+                timeout=timeout + 4
             )
             return b"codec_type" in result.stdout
-        except:
+        except Exception:
             return False
+
+    def check_stream(url, timeout=6):
+        return check_http(url, timeout)
 
     # 建立别名映射反查表
     alias_map = {}
@@ -536,8 +557,9 @@ def third_stage():
     def probe_group(item):
         ip, entries = item
         rep_channels = [u for c, u in entries if c == "CCTV1"]
+        # 没有 CCTV1 时退化为探测该 IP 的第一个频道，避免整组被丢弃
         if not rep_channels:
-            return []
+            rep_channels = [entries[0][1]]
         if any(check_stream(u) for u in rep_channels):
             return [f"{c},{u}" for c, u in entries]
         return []
@@ -548,15 +570,37 @@ def third_stage():
                 if line not in valid_lines:
                     valid_lines.append(line)
 
+    # 探活几乎全失败时（常见：Actions 出口网络到国内组播代理不通），退化为不做探活
+    # 直接按频道名出列表，保证订阅文件永远有内容，由播放器自己容错重试
+    if len(valid_lines) < 3:
+        print("⚠️ 探活成功数过少，改用「不过滤」模式生成订阅列表")
+        valid_lines = []
+        for ip, entries in groups.items():
+            for c, u in entries:
+                line = f"{c},{u}"
+                if line not in valid_lines:
+                    valid_lines.append(line)
+        print(f"ℹ️ 不过滤模式候选 {len(valid_lines)} 条")
+
     # 分类 + 排序输出
+    if len(valid_lines) < 3 and os.path.exists(IPTV_FILE):
+        old_lines = open(IPTV_FILE, encoding="utf-8").read().splitlines()
+        if len(old_lines) > 10:
+            print(f"⚠️ 本轮仅探测到 {len(valid_lines)} 条，保留原 IPTV.txt（{len(old_lines)} 行）不覆盖")
+            return
+
     with open(IPTV_FILE, "w", encoding="utf-8") as f:
         for category, ch_list in CHANNEL_CATEGORIES.items():
             f.write(f"{category},#genre#\n")
             for ch in ch_list:
+                count = 0
                 for line in valid_lines:
                     name = line.split(",", 1)[0]
                     if name == ch:
                         f.write(line + "\n")
+                        count += 1
+                        if count >= 20:   # 同频道最多保留 20 个源，避免订阅过大卡播放器
+                            break
             f.write("\n")
 
     print(f"✅ IPTV.txt 分类+映射修正完成，共 {len(valid_lines)} 条有效频道")
