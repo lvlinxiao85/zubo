@@ -1,0 +1,23 @@
+name: Manual trigger
+
+on:
+  push:
+    paths:
+      - ".trigger"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch FOFA IP workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run ip.yml --ref main --repo "${{ github.repository }}"
+          sleep 8
+          gh run list --repo "${{ github.repository }}" --limit 3
