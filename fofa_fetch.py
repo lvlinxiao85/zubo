@@ -631,7 +631,8 @@ def push_all_files():
 # 主执行逻辑
 if __name__ == "__main__":
     run_count = first_stage()
-    if run_count in [12, 24, 36, 48, 60, 72]:
-        second_stage()
-        third_stage()
+    # 每轮都重建 zubo.txt 与 IPTV.txt（内部已有「探不到就保留旧文件」保护，
+    # 不会再用空结果覆盖订阅）
+    second_stage()
+    third_stage()
     push_all_files()
