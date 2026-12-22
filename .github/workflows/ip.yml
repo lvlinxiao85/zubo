@@ -33,6 +33,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Run fofa_fetch.py
+        env:
+          FOFA_EMAIL: ${{ secrets.FOFA_EMAIL }}
+          FOFA_KEY: ${{ secrets.FOFA_KEY }}
+          FOFA_COOKIE: ${{ secrets.FOFA_COOKIE }}
         run: python fofa_fetch.py
 
       - name: Commit and push changes
@@ -40,6 +44,6 @@ jobs:
           git config --global user.name "github-actions"
           git config --global user.email "github-actions@users.noreply.github.com"
           git pull --rebase origin "${GITHUB_REF_NAME}" || true
-          git add zubo.txt IPTV.txt 计数.txt ip/*.txt || true
-          git commit -m "自动更新 FOFA 数据文件（zubo.txt, IPTV.txt, 计数.txt, ip/省份运营商.txt）" || echo "No changes to commit"
+          git add zubo.txt IPTV.txt 计数.txt 抓取状态.txt ip/*.txt || true
+          git commit -m "自动更新 FOFA 数据文件（zubo.txt, IPTV.txt, 计数.txt, 抓取状态.txt, ip/省份运营商.txt）" || echo "No changes to commit"
           git push origin "HEAD:${GITHUB_REF_NAME}"
