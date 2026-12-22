@@ -570,23 +570,32 @@ def third_stage():
                 if line not in valid_lines:
                     valid_lines.append(line)
 
-    # 探活几乎全失败时（常见：Actions 出口网络到国内组播代理不通），退化为不做探活
-    # 直接按频道名出列表，保证订阅文件永远有内容，由播放器自己容错重试
-    if len(valid_lines) < 3:
-        print("⚠️ 探活成功数过少，改用「不过滤」模式生成订阅列表")
+    # 只保留能归入分类表的频道，否则写出去也只有空分类
+    category_names = set()
+    for ch_list in CHANNEL_CATEGORIES.values():
+        category_names |= set(ch_list)
+    usable = [l for l in valid_lines if l.split(",", 1)[0] in category_names]
+
+    # 能归类且探活通过的太少时（常见：Actions 出口到国内组播代理不通），
+    # 退化为不做探活，直接按频道名出列表，保证订阅文件永远有内容
+    if len(usable) < 3:
+        print(f"⚠️ 探活后可归类条数仅 {len(usable)} 条，改用「不过滤」模式生成订阅列表")
         valid_lines = []
         for ip, entries in groups.items():
             for c, u in entries:
                 line = f"{c},{u}"
                 if line not in valid_lines:
                     valid_lines.append(line)
-        print(f"ℹ️ 不过滤模式候选 {len(valid_lines)} 条")
+        usable = [l for l in valid_lines if l.split(",", 1)[0] in category_names]
+        print(f"ℹ️ 不过滤模式可归类候选 {len(usable)} 条 / 总候选 {len(valid_lines)} 条")
+    else:
+        valid_lines = usable
 
     # 分类 + 排序输出
     if len(valid_lines) < 3 and os.path.exists(IPTV_FILE):
         old_lines = open(IPTV_FILE, encoding="utf-8").read().splitlines()
         if len(old_lines) > 10:
-            print(f"⚠️ 本轮仅探测到 {len(valid_lines)} 条，保留原 IPTV.txt（{len(old_lines)} 行）不覆盖")
+            print(f"⚠️ 本轮仅得到 {len(valid_lines)} 条，保留原 IPTV.txt（{len(old_lines)} 行）不覆盖")
             return
 
     with open(IPTV_FILE, "w", encoding="utf-8") as f:
