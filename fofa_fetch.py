@@ -30,6 +30,12 @@ API_PAGE_SIZE = 1000      # FOFA API 每页条数
 API_MAX_PAGES = 5         # 每条查询最多翻几页
 WEB_MAX_PAGES = 1         # 网页模式分页无效，固定取第 1 页
 
+# ---- 测速探活参数（卡顿主要由死链/低带宽源导致，这里决定入榜门槛）----
+PROBE_SECONDS = 4         # 每条源最多测多少秒
+MIN_PROBE_BYTES = 400 * 1024   # 测速期间至少要拉到多少字节才算「真的在出流」
+MIN_BITRATE_KBPS = 1200   # 折算带宽低于此值不写进订阅（标清约 1.2Mbps，高清 4Mbps+）
+MAX_SOURCES_PER_CHANNEL = 5    # 每个频道保留几个源（供播放器自动换源）
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -497,37 +503,42 @@ def second_stage():
 # ===============================
 # 第三阶段：检测代表频道并生成 IPTV.txt（使用 ffprobe + 映射匹配 + 分类排序）
 def third_stage():
-    print("🧩 第三阶段：检测代表频道生成 IPTV.txt")
+    print("🧩 第三阶段：测速探活并生成 IPTV.txt")
     if not os.path.exists(ZUBO_FILE):
         print("⚠️ zubo.txt 不存在，跳过")
         return
 
-    def check_http(url, timeout=6):
-        """先用 HTTP 探测（快、容忍握手差异），失败再交给 ffprobe 判定"""
+    def measure_stream(url, max_bytes=MIN_PROBE_BYTES, max_sec=PROBE_SECONDS):
+        """真实拉流测速：返回估算码率 kbps，0 表示不可用。
+        只看 HTTP 200 会把大量『连上就断』的源放进订阅，从而卡顿。"""
+        got = 0
         try:
-            r = requests.get(url, timeout=timeout, stream=True,
+            r = requests.get(url, stream=True, timeout=(4, max_sec + 3),
                              headers={"User-Agent": "Lavf/59.27.100"})
-            ok = r.status_code in (200, 206)
-            if ok:
-                ok = len(next(r.iter_content(2048), b"")) > 0
+            if r.status_code not in (200, 206):
+                r.close()
+                return 0.0
+            start = time.time()
+            for chunk in r.iter_content(65536):
+                got += len(chunk)
+                if got >= max_bytes or time.time() - start > max_sec:
+                    break
             r.close()
-            if ok:
-                return True
+            el = max(time.time() - start, 0.1)
+            if got < max_bytes * 0.6:      # 数据量不够，视为不稳/带宽不足
+                return 0.0
+            return got * 8 / 1000 / min(el, max_sec)
         except Exception:
-            pass
-        try:
-            result = subprocess.run(
-                ["ffprobe", "-v", "error", "-show_streams", "-i", url],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=timeout + 4
-            )
-            return b"codec_type" in result.stdout
-        except Exception:
-            return False
-
-    def check_stream(url, timeout=6):
-        return check_http(url, timeout)
+            # 拉流失败时再给 ffprobe 一次机会（少数代理对 Range/长连接挑剔）
+            try:
+                result = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+                     "-read_intervals", "%+2", "-i", url],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=max_sec + 4)
+                return MIN_BITRATE_KBPS if b"codec_type" in result.stdout else 0.0
+            except Exception:
+                return 0.0
 
     # 建立别名映射反查表
     alias_map = {}
@@ -535,84 +546,89 @@ def third_stage():
         for alias in aliases:
             alias_map[alias] = main_name
 
-    # 按 IP 分组
+    # 按代理 IP 分组（同一 udpxy 往往承载整套频道）
     groups = {}
     with open(ZUBO_FILE, encoding="utf-8") as f:
         for line in f:
             if "," not in line:
                 continue
             ch_name, url = line.strip().split(",", 1)
-
-            # 频道别名归一化
             ch_main = alias_map.get(ch_name, ch_name)
-
             m = re.match(r"http://(.*?)/", url)
             if m:
-                ip = m.group(1)
-                groups.setdefault(ip, []).append((ch_main, url))
+                groups.setdefault(m.group(1), []).append((ch_main, url))
 
-    # 检测代表频道 CCTV1（并发探测，避免逐个 ffprobe 拖几分钟）
-    valid_lines = []
+    print(f"ℹ️ 候选代理 {len(groups)} 个，开始测速（阈值 {MIN_BITRATE_KBPS} kbps）")
 
+    # 组级测速：组内多点抽样，取该组最快值作为整组带宽
     def probe_group(item):
         ip, entries = item
-        rep_channels = [u for c, u in entries if c == "CCTV1"]
-        # 没有 CCTV1 时退化为探测该 IP 的第一个频道，避免整组被丢弃
-        if not rep_channels:
-            rep_channels = [entries[0][1]]
-        if any(check_stream(u) for u in rep_channels):
-            return [f"{c},{u}" for c, u in entries]
-        return []
+        cands = [u for c, u in entries if c == "CCTV1"][:2]
+        others = [u for c, u in entries if c != "CCTV1"]
+        if others:
+            step = max(1, len(others) // 4)
+            cands += others[::step][:4]
+        best = 0.0
+        for u in cands:
+            best = max(best, measure_stream(u))
+            if best >= MIN_BITRATE_KBPS:
+                break
+        if best < MIN_BITRATE_KBPS:
+            return ip, 0.0, []
+        return ip, best, entries
 
+    scored = []           # (kbps, ip, channel, url)
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-        for lines in pool.map(probe_group, groups.items()):
-            for line in lines:
-                if line not in valid_lines:
-                    valid_lines.append(line)
+        for ip, kbps, entries in pool.map(probe_group, groups.items()):
+            if kbps <= 0:
+                continue
+            for c, u in entries:
+                scored.append((kbps, ip, c, u))
 
-    # 只保留能归入分类表的频道，否则写出去也只有空分类
     category_names = set()
     for ch_list in CHANNEL_CATEGORIES.values():
         category_names |= set(ch_list)
-    usable = [l for l in valid_lines if l.split(",", 1)[0] in category_names]
 
-    # 能归类且探活通过的太少时（常见：Actions 出口到国内组播代理不通），
-    # 退化为不做探活，直接按频道名出列表，保证订阅文件永远有内容
+    usable = [x for x in scored if x[2] in category_names]
+    print(f"ℹ️ 测速通过 {len(scored)} 条，其中可归类 {len(usable)} 条，"
+          f"涉及代理 {len({x[1] for x in scored})} 个")
+
+    # 测速结果太少时（常见：Actions 出口到国内组播代理不通），退化为不过滤输出，
+    # 保证订阅永远有内容；这类源能否播由播放器自己判断
     if len(usable) < 3:
-        print(f"⚠️ 探活后可归类条数仅 {len(usable)} 条，改用「不过滤」模式生成订阅列表")
-        valid_lines = []
+        print(f"⚠️ 测速可归类条数仅 {len(usable)} 条，改用「不过滤」模式生成订阅列表")
+        scored = []
         for ip, entries in groups.items():
             for c, u in entries:
-                line = f"{c},{u}"
-                if line not in valid_lines:
-                    valid_lines.append(line)
-        usable = [l for l in valid_lines if l.split(",", 1)[0] in category_names]
-        print(f"ℹ️ 不过滤模式可归类候选 {len(usable)} 条 / 总候选 {len(valid_lines)} 条")
-    else:
-        valid_lines = usable
+                scored.append((0.0, ip, c, u))
+        usable = [x for x in scored if x[2] in category_names]
+        print(f"ℹ️ 不过滤模式可归类候选 {len(usable)} 条 / 总候选 {len(scored)} 条")
 
-    # 分类 + 排序输出
-    if len(valid_lines) < 3 and os.path.exists(IPTV_FILE):
+    if len(usable) < 3 and os.path.exists(IPTV_FILE):
         old_lines = open(IPTV_FILE, encoding="utf-8").read().splitlines()
         if len(old_lines) > 10:
-            print(f"⚠️ 本轮仅得到 {len(valid_lines)} 条，保留原 IPTV.txt（{len(old_lines)} 行）不覆盖")
+            print(f"⚠️ 本轮仅得到 {len(usable)} 条，保留原 IPTV.txt（{len(old_lines)} 行）不覆盖")
             return
+
+    # 按带宽降序，保证播放器优先命中快的源
+    usable.sort(key=lambda x: -x[0])
 
     with open(IPTV_FILE, "w", encoding="utf-8") as f:
         for category, ch_list in CHANNEL_CATEGORIES.items():
             f.write(f"{category},#genre#\n")
             for ch in ch_list:
-                count = 0
-                for line in valid_lines:
-                    name = line.split(",", 1)[0]
-                    if name == ch:
-                        f.write(line + "\n")
-                        count += 1
-                        if count >= 20:   # 同频道最多保留 20 个源，避免订阅过大卡播放器
-                            break
+                picked = 0
+                for kbps, ip, c, u in usable:
+                    if c != ch:
+                        continue
+                    f.write(f"{c},{u}\n")
+                    picked += 1
+                    # 同频道保留多个源用于自动换源，但不超过上限
+                    if picked >= MAX_SOURCES_PER_CHANNEL:
+                        break
             f.write("\n")
 
-    print(f"✅ IPTV.txt 分类+映射修正完成，共 {len(valid_lines)} 条有效频道")
+    print(f"✅ IPTV.txt 生成完成，共 {len(usable)} 条有效源（每频道最多 {MAX_SOURCES_PER_CHANNEL} 个）")
 
 # ===============================
 # 文件推送
