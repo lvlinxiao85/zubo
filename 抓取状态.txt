@@ -1,13 +1,13 @@
-运行时间：2026-12-25 19:36:34
+运行时间：2026-12-25 23:44:18
 抓取模式：web(fallback)
 查询数量：7
-  server="udpxy" -> 8 个
-  server="udpxy" && country="CN" -> 7 个
-  "udpxy" && country="CN" -> 8 个
+  server="udpxy" -> 9 个
+  server="udpxy" && country="CN" -> 10 个
+  "udpxy" && country="CN" -> 9 个
   "udpxy" && country="HK" -> 1 个
   "udpxy" && country="TW" -> 10 个
   server="udpxy" && port="5140" -> 0 个
   "udpxy" && port="4022" -> 0 个
-抓取结果总计（去重后）：34 个
-写入 ip 文件：30 个
-当前轮次：66
+抓取结果总计（去重后）：25 个
+写入 ip 文件：24 个
+当前轮次：67
